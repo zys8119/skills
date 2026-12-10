@@ -192,6 +192,7 @@ do_help() {
 
 📦 应用与系统
   /open <应用|路径|URL>
+  打开百度搜索X     网页搜索关键词（谷歌搜索X 走 Google）
   /quit <应用>
   /run <shell命令>   执行命令（60s 超时）
   /vol 0-100 | +10 | -10
@@ -248,9 +249,31 @@ do_shot() {
 }
 
 do_open() {
-    local arg="$1"
+    local arg="$1" q="" eng="baidu" url
     if [ -z "$arg" ]; then
-        send_text "用法：/open <应用名|文件路径|URL>"
+        send_text "用法：/open <应用名|文件路径|URL>，或「打开百度搜索 <关键词>」"
+        return
+    fi
+    case "$arg" in
+        百度搜索*)          q="${arg#百度搜索}" ;;
+        百度一下*)          q="${arg#百度一下}" ;;
+        谷歌搜索*)          eng="google"; q="${arg#谷歌搜索}" ;;
+        [Gg]oogle搜索*)     eng="google"; q="${arg#*搜索}" ;;
+        搜索*)              q="${arg#搜索}" ;;
+        搜一下*)            q="${arg#搜一下}" ;;
+    esac
+    q="$(printf '%s' "$q" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -n "$q" ]; then
+        if [ "$eng" = "google" ]; then
+            url="https://www.google.com/search?q=$(printf '%s' "$q" | sed 's/ /%20/g')"
+        else
+            url="https://www.baidu.com/s?wd=$(printf '%s' "$q" | sed 's/ /%20/g')"
+        fi
+        if open "$url"; then
+            send_text "🔎 已搜索：$q"
+        else
+            send_text "❌ 搜索失败：$q"
+        fi
         return
     fi
     case "$arg" in
