@@ -1,0 +1,744 @@
+#!/bin/bash
+# wxctl - 通过微信远程控制 macOS
+# 依赖：x-cmd (x weixin)、macOS 自带命令
+set -u
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF="$SELF_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+STATE_DIR="${WXCTL_STATE_DIR:-$HOME/.local/state/wechat-pc-control}"
+CONFIG="${WXCTL_CONFIG:-$HOME/.config/wechat-pc-control/config}"
+PID_FILE="$STATE_DIR/wxctl.pid"
+LOG_FILE="$STATE_DIR/wxctl.log"
+PLIST_LABEL="com.wechat-pc-control.wxctl"
+PLIST_FILE="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
+SHOT_DIR="$STATE_DIR/shots"
+KEYCHAIN_SERVICE="wechat-pc-control"
+KEYCHAIN_ACCOUNT="unlock"
+VERSION="1.0.0"
+
+export PATH="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+mkdir -p "$STATE_DIR" "$SHOT_DIR" 2>/dev/null
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"; }
+
+load_config() {
+    WXCTL_ALLOW=""
+    WXCTL_ALLOW_SUDO=0
+    WXCTL_AI_CMD=""
+    WXCTL_AI_TIMEOUT=120
+    WXCTL_RUN_TIMEOUT=60
+    WXCTL_MAX_OUTPUT=3500
+    [ -f "$CONFIG" ] && . "$CONFIG"
+}
+
+owner_id() {
+    local f="${WXCTL_WEIXIN_CFG:-$HOME/.x-cmd.root/local/cfg/weixin/X.cfg.yml}"
+    [ -f "$f" ] || return 0
+    awk '
+        /^[[:space:]]*user:/ { in_user = 1; next }
+        in_user && /^[[:space:]]*id:/ {
+            line = $0
+            sub(/^[^:]*:[[:space:]]*/, "", line)
+            gsub(/"/, "", line)
+            gsub(/[[:space:]]+$/, "", line)
+            print line
+            exit
+        }
+    ' "$f"
+}
+
+is_allowed() {
+    local sender="$1" allow a
+    [ -n "$sender" ] || return 1
+    allow="${WXCTL_ALLOW:-}"
+    [ -n "$allow" ] || allow="$(owner_id)"
+    local IFS=,
+    for a in $allow; do
+        a="$(printf '%s' "$a" | tr -d '[:space:]')"
+        [ -n "$a" ] && [ "$a" = "$sender" ] && return 0
+    done
+    return 1
+}
+
+trunc() {
+    local s="$1" max="${WXCTL_MAX_OUTPUT:-3500}"
+    if [ "${#s}" -gt "$max" ]; then
+        printf '%s\n\n…(已截断，共 %s 字)' "${s:0:$max}" "${#s}"
+    else
+        printf '%s' "$s"
+    fi
+}
+
+wx_send() {
+    local out rc
+    out="$(x weixin send "$@" 2>>"$LOG_FILE")"
+    rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out" >>"$LOG_FILE"
+    [ "$rc" -eq 0 ] && return 0
+    # 新版接口返回 {"message_id":...}，旧版 CLI 会误判为失败
+    printf '%s' "$out" | grep -q '"message_id"' && return 0
+    printf '%s\n' "$out" >&2
+    return "$rc"
+}
+
+send_text() {
+    local text="$1"
+    log "send: $(printf '%s' "$text" | head -c 500 | tr '\n' ' ')"
+    if [ "${WXCTL_DRY:-0}" = "1" ]; then
+        printf '%s\n' "$text"
+        return 0
+    fi
+    wx_send --text "$text"
+}
+
+send_image() {
+    local file="$1"
+    log "send image: $file"
+    if [ "${WXCTL_DRY:-0}" = "1" ]; then
+        printf '[dry] image: %s\n' "$file"
+        return 0
+    fi
+    wx_send --image "$file"
+}
+
+kill_tree() {
+    local pid="$1" sig="$2" c
+    for c in $(pgrep -P "$pid" 2>/dev/null); do
+        kill_tree "$c" "$sig"
+    done
+    kill -"$sig" "$pid" 2>/dev/null
+}
+
+run_limited() {
+    local secs="$1" outfile="$2" merge="$3"
+    shift 3
+    : >"$outfile"
+    if [ "$merge" = "1" ]; then
+        ( "$@" ) >>"$outfile" 2>&1 &
+    else
+        ( "$@" ) >>"$outfile" 2>>"$LOG_FILE" &
+    fi
+    local pid=$! waited=0 rc=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$secs" ]; then
+            log "timeout after ${secs}s: $*"
+            kill_tree "$pid" TERM
+            sleep 1
+            kill_tree "$pid" KILL
+            rc=124
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null
+    local wrc=$?
+    if [ "$rc" != "124" ]; then
+        rc=$wrc
+    fi
+    cat "$outfile"
+    return "$rc"
+}
+
+screen_locked() {
+    ioreg -n Root -d1 2>/dev/null | grep -q 'CGSSessionScreenIsLocked"=Yes'
+}
+
+ensure_config() {
+    local owner
+    mkdir -p "$(dirname "$CONFIG")"
+    [ -f "$CONFIG" ] && return 0
+    owner="$(owner_id)"
+    cat >"$CONFIG" <<EOF
+# wechat-pc-control 配置（修改后重启守护进程生效：wxctl restart）
+
+# 允许控制电脑的微信 sender id，逗号分隔。留空则自动使用 x weixin 的 owner user_id
+WXCTL_ALLOW="${owner}"
+
+# 是否允许通过微信执行 sudo（0/1）
+WXCTL_ALLOW_SUDO=0
+
+# 自定义 AI 命令（可选）。留空时依次尝试 x ask -> claude
+WXCTL_AI_CMD=""
+
+# 单条回复最大字符数
+WXCTL_MAX_OUTPUT=3500
+
+# 命令超时（秒）
+WXCTL_RUN_TIMEOUT=60
+WXCTL_AI_TIMEOUT=120
+EOF
+    chmod 600 "$CONFIG"
+    log "created config: $CONFIG (owner=${owner:-none})"
+}
+
+# ---------------------------------------------------------------- 控制动作
+
+do_help() {
+    send_text "$(cat <<'EOF'
+🤖 微信远程控制 · 命令表
+
+📊 状态
+  /status            系统/电量/前台应用
+  /app               当前前台应用
+
+🖥 屏幕
+  /shot              截屏并回传图片
+  /lock              锁屏
+  /unlock            解锁（密码存钥匙串）
+  /wake              唤醒屏幕
+  /off               关闭显示器
+
+📦 应用与系统
+  /open <应用|路径|URL>
+  /quit <应用>
+  /run <shell命令>   执行命令（60s 超时）
+  /vol 0-100 | +10 | -10
+  /mute  /unmute
+  /type <文本>       向当前窗口输入
+  /clip  [set <文本>] 读取/写入剪贴板
+  /notify <文本>     系统通知
+  /say <文本>        语音朗读
+
+🧠 AI
+  /ai <问题>
+  直接发任意文字 = 与 AI 对话
+
+示例：/open Safari   /run ls -la ~   /解开锁
+EOF
+)"
+}
+
+do_status() {
+    local batt vol front lock ip up daemon
+    batt="$(pmset -g batt 2>/dev/null | tail -n 1 | sed -e 's/^[[:space:]]*//' -e 's/;[[:space:]]*.*$//')"
+    vol="$(osascript -e 'output volume of (get volume settings)' 2>/dev/null)"
+    front="$(osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true' 2>/dev/null)"
+    lock="否"
+    screen_locked && lock="是"
+    ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)"
+    up="$(uptime 2>/dev/null | sed -e 's/^.* up //' -e 's/,.*$//')"
+    if is_running; then daemon="运行中 (pid $(cat "$PID_FILE"))"; else daemon="未运行"; fi
+    send_text "💻 $(scutil --get ComputerName 2>/dev/null || hostname)
+系统: macOS $(sw_vers -productVersion 2>/dev/null)
+运行: ${up:-?}
+电量: ${batt:-未知}
+锁屏: $lock
+音量: ${vol:-?}
+前台: ${front:-?}
+IP: ${ip:-无}
+守护: $daemon"
+}
+
+do_shot() {
+    local f
+    f="$SHOT_DIR/shot-$(date +%Y%m%d-%H%M%S).png"
+    if ! screencapture -x "$f" 2>>"$LOG_FILE" || [ ! -s "$f" ]; then
+        send_text "❌ 截屏失败：请为运行本服务的终端/Trae 授予「屏幕录制」权限"
+        return 1
+    fi
+    sips -Z 2000 "$f" >/dev/null 2>&1
+    if send_image "$f"; then
+        log "screenshot sent: $f"
+    else
+        send_text "❌ 截屏已生成但发送失败: $f"
+    fi
+    ls -t "$SHOT_DIR"/shot-*.png 2>/dev/null | tail -n +21 | xargs rm -f 2>/dev/null
+}
+
+do_open() {
+    local arg="$1"
+    if [ -z "$arg" ]; then
+        send_text "用法：/open <应用名|文件路径|URL>"
+        return
+    fi
+    case "$arg" in
+        http://*|https://*|file://*)
+            open "$arg" ;;
+        /*|~*)
+            open "${arg/#\~/$HOME}" ;;
+        *)
+            open -a "$arg" 2>/dev/null || open "$arg" ;;
+    esac
+    if [ $? -eq 0 ]; then
+        send_text "✅ 已打开：$arg"
+    else
+        send_text "❌ 打开失败：$arg"
+    fi
+}
+
+do_quit() {
+    local app="$1"
+    if [ -z "$app" ]; then
+        send_text "用法：/quit <应用名>"
+        return
+    fi
+    local sc="$STATE_DIR/quit.scpt"
+    cat >"$sc" <<'APPLESCRIPT'
+on run argv
+    tell application (item 1 of argv) to quit
+end run
+APPLESCRIPT
+    if run_limited 15 "$STATE_DIR/.quit.out" 1 osascript "$sc" "$app"; then
+        send_text "✅ 已退出：$app"
+    else
+        send_text "❌ 退出失败：$app"
+    fi
+}
+
+do_run() {
+    local cmd="$1" out rc
+    if [ -z "$cmd" ]; then
+        send_text "用法：/run <shell命令>"
+        return
+    fi
+    if [ "${WXCTL_ALLOW_SUDO:-0}" != "1" ] && printf '%s' "$cmd" | grep -qiE '(^|[;&|[:space:]])sudo([[:space:]]|$)'; then
+        send_text "⛔ 已拒绝：默认禁止 sudo（可在配置中设置 WXCTL_ALLOW_SUDO=1）"
+        return
+    fi
+    case "$cmd" in
+        *"rm -rf /"*|*"mkfs"*|*"dd if="*|*"shutdown"*|*"reboot"*|*"halt"*)
+            send_text "⛔ 已拒绝：命令包含高风险操作"
+            return ;;
+    esac
+    log "run: $cmd"
+    out="$(run_limited "${WXCTL_RUN_TIMEOUT:-60}" "$STATE_DIR/.run.out" 1 /bin/zsh -lc "cd \"\$HOME\"; $cmd")"
+    rc=$?
+    [ -n "$out" ] || out="(无输出)"
+    send_text "💻 \$ $cmd
+$(trunc "$out")
+[exit $rc]"
+}
+
+do_lock() {
+    if osascript -e 'tell application "System Events" to keystroke "q" using {control down, command down}' >/dev/null 2>&1; then
+        send_text "🔒 已锁屏"
+    elif pmset displaysleepnow >/dev/null 2>&1; then
+        send_text "🔒 已关闭显示器（请在系统设置中启用「需要密码」以锁定）"
+    else
+        send_text "❌ 锁屏失败，请检查辅助功能权限"
+    fi
+}
+
+do_unlock() {
+    local pw="${1:-}" sc="$STATE_DIR/unlock.scpt" rc
+    if [ -z "$pw" ]; then
+        pw="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || true)"
+    fi
+    if [ -z "$pw" ]; then
+        send_text "🔑 未配置解锁密码。请在电脑上运行：wxctl password set"
+        return
+    fi
+    caffeinate -u -t 2 >/dev/null 2>&1
+    sleep 1
+    if command -v cliclick >/dev/null 2>&1; then
+        cliclick -w 200 "t:$pw" kp:return >>"$LOG_FILE" 2>&1
+        rc=$?
+    else
+        cat >"$sc" <<'APPLESCRIPT'
+on run argv
+    tell application "System Events"
+        keystroke (item 1 of argv)
+        delay 0.4
+        key code 36
+    end tell
+end run
+APPLESCRIPT
+        run_limited 15 "$STATE_DIR/.unlock.out" 1 osascript "$sc" "$pw"
+        rc=$?
+        rm -f "$sc"
+    fi
+    if [ "$rc" -ne 0 ]; then
+        send_text "❌ 解锁指令执行失败（exit=$rc）。请检查「辅助功能」权限，或安装 cliclick：brew install cliclick"
+        return
+    fi
+    sleep 1
+    if screen_locked; then
+        send_text "⚠️ 已发送解锁指令但仍检测到锁屏。请检查「系统设置 > 隐私与安全性 > 辅助功能」授权；FileVault 开机锁屏无法用此方式解锁。"
+    else
+        send_text "🔓 已解锁"
+    fi
+}
+
+do_wake() {
+    caffeinate -u -t 5 >/dev/null 2>&1
+    send_text "☀️ 已发送唤醒指令（仅当电脑未休眠时有效）"
+}
+
+do_vol() {
+    local arg="${1:-}" cur
+    cur="$(osascript -e 'output volume of (get volume settings)' 2>/dev/null)"
+    case "$arg" in
+        ""|get)
+            send_text "🔊 当前音量：${cur:-?}" ; return ;;
+        +*)
+            local n=$(( ${cur:-50} + ${arg#+} )) ;;
+        -*)
+            local n=$(( ${cur:-50} - ${arg#-} )) ;;
+        *[!0-9]*)
+            send_text "用法：/vol 0-100，或 /vol +10 / -10" ; return ;;
+        *)
+            local n="$arg" ;;
+    esac
+    [ "$n" -lt 0 ] && n=0
+    [ "$n" -gt 100 ] && n=100
+    osascript -e "set volume output volume $n" >/dev/null 2>&1
+    send_text "🔊 音量已设为 $n"
+}
+
+do_type() {
+    local text="$1" sc="$STATE_DIR/type.scpt"
+    if [ -n "$text" ]; then
+        cat >"$sc" <<'APPLESCRIPT'
+on run argv
+    tell application "System Events" to keystroke (item 1 of argv)
+end run
+APPLESCRIPT
+        if run_limited 15 "$STATE_DIR/.type.out" 1 osascript "$sc" "$text"; then
+            send_text "⌨️ 已输入"
+        else
+            send_text "❌ 输入失败，请检查辅助功能权限"
+        fi
+    else
+        send_text "用法：/type <文本>"
+    fi
+}
+
+do_notify() {
+    local text="$1"
+    if [ -z "$text" ]; then send_text "用法：/notify <文本>"; return; fi
+    osascript - "$text" <<'APPLESCRIPT' >/dev/null 2>&1
+on run argv
+    display notification (item 1 of argv) with title "微信远程"
+end run
+APPLESCRIPT
+    send_text "🔔 已发送系统通知"
+}
+
+do_clip() {
+    local arg="$1"
+    case "$arg" in
+        ""|get)
+            send_text "📋 剪贴板：
+$(trunc "$(pbpaste 2>/dev/null)")" ;;
+        set\ *)
+            printf '%s' "${arg#set }" | pbcopy
+            send_text "📋 已写入剪贴板" ;;
+        *)
+            printf '%s' "$arg" | pbcopy
+            send_text "📋 已写入剪贴板" ;;
+    esac
+}
+
+do_front() {
+    local front
+    front="$(osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true' 2>/dev/null)"
+    send_text "🪟 前台应用：${front:-未知}"
+}
+
+do_ai() {
+    local prompt="$1" out rc wrapped
+    if [ -z "$prompt" ]; then
+        send_text "用法：直接发文字，或 /ai <问题>"
+        return
+    fi
+    log "ai: $prompt"
+    if [ -n "${WXCTL_AI_CMD:-}" ]; then
+        out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 /bin/zsh -lc "$WXCTL_AI_CMD \"\$1\"" _ "$prompt")"
+        rc=$?
+    else
+        wrapped="你是用户 Mac 上的远程助手。请使用用户所用的语言，简洁回答，不要输出多余解释。用户说：$prompt"
+        out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 x ask --quick "$wrapped")"
+        rc=$?
+        if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+            out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 claude -p "$prompt")"
+            rc=$?
+        fi
+    fi
+    if [ -z "$out" ]; then
+        send_text "🤖 AI 无响应（exit=$rc）。请检查 x ask / claude 是否已配置。"
+        return
+    fi
+    send_text "🤖 $(trunc "$out")"
+}
+
+# ---------------------------------------------------------------- 消息分发
+
+_handle() {
+    local body="${MSG_BODY:-}" type="${MSG_TYPE:-1}" sender="${MSG_FROM:-}" cmd rest
+    load_config
+    body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    log "recv type=$type from=$sender body=$(printf '%s' "$body" | head -c 300)"
+    case "$sender" in
+        *@im.bot) log "ignore bot self message"; return 0 ;;
+    esac
+    if ! is_allowed "$sender"; then
+        log "denied sender=$sender"
+        send_text "⛔ 未授权账号：$sender
+如需授权，在电脑上运行：wxctl allow $sender"
+        return 0
+    fi
+    [ "$type" = "1" ] || return 0
+    [ -n "$body" ] || return 0
+
+    case "$body" in
+        打开*)  do_open "$(printf '%s' "${body#打开}" | sed 's/^[[:space:]]*//')"; return 0 ;;
+        运行*)  do_run "$(printf '%s' "${body#运行}" | sed 's/^[[:space:]]*//')"; return 0 ;;
+        截屏*|截图*) do_shot; return 0 ;;
+        锁屏*)  do_lock; return 0 ;;
+        解锁*)  do_unlock "$(printf '%s' "${body#解锁}" | sed 's/^[[:space:]]*//')"; return 0 ;;
+        状态)   do_status; return 0 ;;
+        帮助)   do_help; return 0 ;;
+    esac
+
+    cmd="${body%% *}"
+    rest="${body#* }"
+    [ "$rest" = "$body" ] && rest=""
+
+    case "$cmd" in
+        /help|help)                 do_help ;;
+        /status|status|/状态)       do_status ;;
+        /shot|/screenshot|/截图|/截屏) do_shot ;;
+        /open|/打开)                do_open "$rest" ;;
+        /quit|/close|/关闭)         do_quit "$rest" ;;
+        /run|/运行)                 do_run "$rest" ;;
+        /lock|/锁屏)                do_lock ;;
+        /unlock|/解锁)              do_unlock "$rest" ;;
+        /wake|/唤醒)                do_wake ;;
+        /off|/displayoff|/息屏)     pmset displaysleepnow >/dev/null 2>&1; send_text "💤 已关闭显示器" ;;
+        /vol|/volume|/音量)         do_vol "$rest" ;;
+        /mute|/静音)                osascript -e 'set volume with output muted' >/dev/null 2>&1; send_text "🔇 已静音" ;;
+        /unmute|/取消静音)          osascript -e 'set volume without output muted' >/dev/null 2>&1; send_text "🔊 已取消静音" ;;
+        /type|/输入)                do_type "$rest" ;;
+        /notify|/通知)              do_notify "$rest" ;;
+        /say|/朗读)                 say "$rest" >/dev/null 2>&1 & send_text "🔊 已朗读" ;;
+        /clip|/剪贴板)              do_clip "$rest" ;;
+        /app|/前台)                 do_front ;;
+        /ai|ai|/问)                 do_ai "$rest" ;;
+        /*)                         send_text "未知命令：${cmd}（发送 /help 查看帮助）" ;;
+        *)                          do_ai "$body" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- 守护进程
+
+is_running() {
+    [ -f "$PID_FILE" ] || return 1
+    local pid; pid="$(cat "$PID_FILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+launchd_loaded() {
+    launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1
+}
+
+write_plist() {
+    mkdir -p "$HOME/Library/LaunchAgents"
+    local path_env="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    cat >"$PLIST_FILE" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$PLIST_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$SELF</string>
+        <string>_daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>WorkingDirectory</key>
+    <string>$HOME</string>
+    <key>StandardOutPath</key>
+    <string>$STATE_DIR/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>$STATE_DIR/launchd.err.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$path_env</string>
+        <key>WXCTL_STATE_DIR</key>
+        <string>$STATE_DIR</string>
+        <key>WXCTL_CONFIG</key>
+        <string>$CONFIG</string>
+    </dict>
+</dict>
+</plist>
+EOF
+    chmod 644 "$PLIST_FILE"
+}
+
+_daemon() {
+    echo $$ >"$PID_FILE"
+    trap 'rm -f "$PID_FILE"' EXIT INT TERM
+    exec >>"$LOG_FILE" 2>&1
+    log "daemon start pid=$$"
+    while true; do
+        x weixin react -- "$SELF" _handle
+        log "react exited rc=$?; restart in 5s"
+        sleep 5
+    done
+}
+
+do_start() {
+    ensure_config
+    if is_running || launchd_loaded; then
+        local cur; cur="$(cat "$PID_FILE" 2>/dev/null)"
+        echo "已在运行${cur:+ pid=$cur}"
+        return 0
+    fi
+    if [ -z "$(owner_id)" ]; then
+        echo "❌ 未检测到微信 bot 登录信息，请先运行：x weixin login 扫码登录" >&2
+        return 1
+    fi
+    write_plist
+    launchctl bootout "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1 || true
+    if launchctl bootstrap "gui/$(id -u)" "$PLIST_FILE" >/dev/null 2>&1 ||
+       launchctl load -w "$PLIST_FILE" >/dev/null 2>&1; then
+        log "launchd bootstrap: $PLIST_FILE"
+    else
+        log "launchd failed, fallback to nohup"
+        nohup "$SELF" _daemon >>"$LOG_FILE" 2>&1 &
+        echo $! >"$PID_FILE"
+    fi
+    sleep 2
+    if is_running; then
+        echo "✅ 已启动 pid=$(cat "$PID_FILE")"
+        echo "日志: $LOG_FILE"
+    else
+        echo "❌ 启动失败，最近日志：" >&2
+        tail -n 20 "$LOG_FILE" >&2
+        tail -n 20 "$STATE_DIR/launchd.err.log" 2>/dev/null >&2
+        return 1
+    fi
+}
+
+do_stop() {
+    if launchd_loaded; then
+        launchctl bootout "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1 ||
+            launchctl unload -w "$PLIST_FILE" >/dev/null 2>&1
+    fi
+    rm -f "$PLIST_FILE"
+    if [ -f "$PID_FILE" ]; then
+        local pid; pid="$(cat "$PID_FILE" 2>/dev/null)"
+        if [ -n "$pid" ]; then
+            kill_tree "$pid" TERM
+            sleep 1
+            kill_tree "$pid" KILL
+        fi
+        rm -f "$PID_FILE"
+    fi
+    echo "已停止"
+}
+
+do_cli_status() {
+    load_config
+    echo "版本: $VERSION"
+    echo "配置: ${CONFIG}（$( [ -f "$CONFIG" ] && echo 存在 || echo 未初始化 )）"
+    echo "白名单: ${WXCTL_ALLOW:-<自动使用 owner user_id>}"
+    echo "owner: $(owner_id)"
+    if is_running; then
+        echo "守护: 运行中 pid=$(cat "$PID_FILE")"
+    elif launchd_loaded; then
+        echo "守护: launchd 已加载（进程启动中）"
+    else
+        echo "守护: 未运行"
+    fi
+    echo "日志: $LOG_FILE"
+    echo "--- 最近 15 行日志 ---"
+    tail -n 15 "$LOG_FILE" 2>/dev/null
+}
+
+do_allow() {
+    local id="${1:-}" cur new
+    if [ -z "$id" ]; then
+        echo "用法：wxctl allow <sender_id>"
+        return 1
+    fi
+    ensure_config
+    cur="$(sed -n 's/^WXCTL_ALLOW="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$CONFIG" 2>/dev/null | head -n 1)"
+    case ",$cur," in
+        *",$id,"*) echo "已存在：$id"; return 0 ;;
+    esac
+    if [ -n "$cur" ]; then new="$cur,$id"; else new="$id"; fi
+    sed -i '' "s|^WXCTL_ALLOW=.*|WXCTL_ALLOW=\"$new\"|" "$CONFIG"
+    echo "✅ 已加入白名单：$id"
+    is_running && echo "提示：运行 wxctl restart 生效"
+}
+
+do_password() {
+    local op="${1:-}"
+    case "$op" in
+        set)
+            printf '输入解锁密码（不回显）: ' >&2
+            local pw
+            IFS= read -rs pw
+            printf '\n' >&2
+            if [ -z "$pw" ]; then echo "密码为空" >&2; return 1; fi
+            security add-generic-password -U -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w "$pw" &&
+                echo "✅ 已保存到钥匙串（${KEYCHAIN_SERVICE}）"
+            ;;
+        delete)
+            security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null 2>&1
+            echo "已删除钥匙串中的解锁密码"
+            ;;
+        *)
+            echo "用法：wxctl password set|delete"
+            ;;
+    esac
+}
+
+do_test() {
+    load_config
+    local owner
+    owner="$(owner_id)"
+    WXCTL_DRY=1 MSG_BODY="$*" MSG_FROM="$owner" MSG_TYPE=1 "$SELF" _handle
+}
+
+usage() {
+    cat <<EOF
+wxctl $VERSION - 通过微信远程控制 macOS
+
+用法:
+  wxctl init                 初始化配置
+  wxctl login                微信扫码登录（透传 x weixin login）
+  wxctl password set         把解锁密码存入 macOS 钥匙串
+  wxctl allow <sender_id>    追加白名单
+  wxctl start|stop|restart   启停后台守护进程（launchd，登录自启）
+  wxctl run                  前台运行（在已授权的终端窗口中使用）
+  wxctl status               查看运行状态与最近日志
+  wxctl log [n]              查看日志
+  wxctl test <命令>          本地模拟一条微信消息（不真正发送）
+  wxctl send <文本>          手动向微信发送文本
+
+配置: $CONFIG
+日志: $LOG_FILE
+EOF
+}
+
+load_config
+case "${1:-help}" in
+    init)       ensure_config; echo "配置: $CONFIG";;
+    login)      x weixin login ;;
+    password)   shift; do_password "$@" ;;
+    allow)      shift; do_allow "$@" ;;
+    start)      do_start ;;
+    stop)       do_stop ;;
+    restart)    do_stop; do_start ;;
+    run)        _daemon ;;
+    status)     do_cli_status ;;
+    log)        tail -n "${2:-80}" "$LOG_FILE" ;;
+    test)       shift; do_test "$@" ;;
+    send)       shift; send_text "$*" ;;
+    _handle)    _handle ;;
+    _daemon)    _daemon ;;
+    version|-v|--version) echo "wxctl $VERSION" ;;
+    help|-h|--help|*) usage ;;
+esac
