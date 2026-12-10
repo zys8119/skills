@@ -10,23 +10,54 @@ STATE_DIR="${WXCTL_STATE_DIR:-$HOME/.local/state/wechat-pc-control}"
 CONFIG="${WXCTL_CONFIG:-$HOME/.config/wechat-pc-control/config}"
 PID_FILE="$STATE_DIR/wxctl.pid"
 LOG_FILE="$STATE_DIR/wxctl.log"
+AI_CONTEXT_FILE="$STATE_DIR/ai-context.log"
 PLIST_LABEL="com.wechat-pc-control.wxctl"
 PLIST_FILE="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 SHOT_DIR="$STATE_DIR/shots"
 KEYCHAIN_SERVICE="wechat-pc-control"
 KEYCHAIN_ACCOUNT="unlock"
-VERSION="1.1.0"
+VERSION="1.6.0"
 
-export PATH="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH="$HOME/.x-cmd.root/bin:$HOME/Library/pnpm:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 mkdir -p "$STATE_DIR" "$SHOT_DIR" 2>/dev/null
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"; }
+
+ai_context_append() {
+    local role="$1" content="$2" max size tmp
+    [ "${WXCTL_DRY:-0}" = "1" ] && return 0
+    [ -n "$content" ] || return 0
+    max="${WXCTL_CONTEXT_MAX_CHARS:-12000}"
+    case "$max" in ''|*[!0-9]*) max=12000 ;; esac
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    printf '\n[%s][%s]\n%s\n' "$(date '+%F %T')" "$role" "$content" >>"$AI_CONTEXT_FILE" 2>/dev/null || return 0
+    chmod 600 "$AI_CONTEXT_FILE" 2>/dev/null
+    size="$(wc -c <"$AI_CONTEXT_FILE" 2>/dev/null | tr -d '[:space:]')"
+    if [ "${size:-0}" -gt "$((max * 2))" ]; then
+        tmp="$AI_CONTEXT_FILE.tmp.$$"
+        if tail -c "$max" "$AI_CONTEXT_FILE" >"$tmp" 2>/dev/null; then
+            mv "$tmp" "$AI_CONTEXT_FILE"
+            chmod 600 "$AI_CONTEXT_FILE" 2>/dev/null
+        else
+            rm -f "$tmp"
+        fi
+    fi
+}
+
+ai_context_read() {
+    local max="${WXCTL_CONTEXT_MAX_CHARS:-12000}"
+    case "$max" in ''|*[!0-9]*) max=12000 ;; esac
+    [ -s "$AI_CONTEXT_FILE" ] || return 0
+    tail -c "$max" "$AI_CONTEXT_FILE" 2>/dev/null
+}
 
 load_config() {
     WXCTL_ALLOW=""
     WXCTL_ALLOW_SUDO=0
     WXCTL_AI_CMD=""
     WXCTL_AI_TIMEOUT=120
+    WXCTL_AI_SANDBOX="${WXCTL_AI_SANDBOX:-danger-full-access}"
+    WXCTL_CONTEXT_MAX_CHARS="${WXCTL_CONTEXT_MAX_CHARS:-12000}"
     WXCTL_RUN_TIMEOUT=60
     WXCTL_MAX_OUTPUT=3500
     [ -f "$CONFIG" ] && . "$CONFIG"
@@ -89,7 +120,11 @@ send_text() {
         printf '%s\n' "$text"
         return 0
     fi
-    wx_send --text "$text"
+    if wx_send --text "$text"; then
+        ai_context_append "微信助手" "$text"
+        return 0
+    fi
+    return 1
 }
 
 send_image() {
@@ -99,7 +134,11 @@ send_image() {
         printf '[dry] image: %s\n' "$file"
         return 0
     fi
-    wx_send --image "$file"
+    if wx_send --image "$file"; then
+        ai_context_append "微信助手" "[图片] $file"
+        return 0
+    fi
+    return 1
 }
 
 kill_tree() {
@@ -159,8 +198,14 @@ WXCTL_ALLOW="${owner}"
 # 是否允许通过微信执行 sudo（0/1）
 WXCTL_ALLOW_SUDO=0
 
-# 自定义 AI 命令（可选）。留空时依次尝试 x ask -> claude
+# 自定义 AI 命令（可选）。留空时依次尝试 codex -> claude
 WXCTL_AI_CMD=""
+
+# AI 处理电脑操作时的 Codex 沙箱。可选 danger-full-access / workspace-write / read-only
+WXCTL_AI_SANDBOX="danger-full-access"
+
+# AI 可读取的最近微信上下文最大字符数
+WXCTL_CONTEXT_MAX_CHARS=12000
 
 # 单条回复最大字符数
 WXCTL_MAX_OUTPUT=3500
@@ -174,6 +219,67 @@ EOF
 }
 
 # ---------------------------------------------------------------- 控制动作
+
+asks_capabilities() {
+    local text="$1"
+    printf '%s' "$text" | grep -Eqi '能做什么|会做什么|能干什么|会干什么|能帮我做什么|有什么功能|有哪些功能|功能情况|能力列表|功能列表|列出.*(能力|功能)|所有能力|全部能力|支持哪些.*(功能|操作|命令)|你会哪些|what can you do|what are your (features|capabilities|functions)|list.*(capabilities|features)'
+}
+
+capabilities_text() {
+    cat <<EOF
+🤖 微信远程控制 · 当前内置能力（v${VERSION}）
+
+1. 系统状态
+- /status：系统版本、运行时间、电量、锁屏、音量、前台应用、IP、守护状态
+- /app：当前前台应用
+
+2. 屏幕与电源
+- /shot、截屏、截图：截屏并回传图片
+- /lock、锁屏：锁定屏幕
+- /unlock、解锁：使用钥匙串密码尝试解锁已登录的锁屏
+- /wake、唤醒：唤醒屏幕（电脑未休眠时有效）
+- /off、息屏：关闭显示器
+
+3. 应用与网页
+- /open <应用|文件路径|URL>、打开X：打开应用、文件或链接
+- “打开百度搜索X”“谷歌搜索X”：打开搜索结果
+- /quit <应用>：退出指定应用
+
+4. 命令、输入与设备控制
+- /run <shell>、运行X：执行 shell，默认 60 秒超时
+- /vol 0-100、/vol +10、/vol -10：读取或调整音量
+- /mute、/unmute：静音或取消静音
+- /type <文本>：向当前窗口输入文本
+- /clip、/clip set <文本>：读取或写入剪贴板
+- /notify <文本>：发送 macOS 通知
+- /say <文本>：语音朗读
+
+5. AI 与会话
+- /ai <问题>：AI 对话；普通文字和未识别命令也交给 AI
+- 默认使用 Codex，失败、超时或空响应时由 Claude 兜底
+- 可读取最近微信上下文，分析请求并调用安全的 macOS/shell 工具
+- 执行前会确认对象、命令、参数和范围；不清楚时发送 1/2/3 + a/b/c 选项式问题
+- 用户明确说“发给我”时，可通过 x weixin 发送文本、图片、文件或视频
+
+6. 服务与安全
+- launchd 登录自启，异常退出自动拉起
+- 微信发送者白名单
+- 默认禁止 sudo 和高风险破坏性命令
+- 解锁密码保存在 macOS 钥匙串
+- /help、/features：查看命令帮助或完整能力清单
+
+限制
+- 当前只接收文本微信消息，非文本消息会被忽略
+- 电脑休眠时无法接收指令；FileVault 开机锁屏无法自动解锁
+- 截屏、锁屏和输入依赖 macOS 屏幕录制/辅助功能权限
+- 超长文本输出会按配置截断；截图只保留最近 20 张
+- 服务不能保证 AI 每次都能完成所有系统操作；受权限、环境、超时和工具可用性限制
+EOF
+}
+
+do_capabilities() {
+    send_text "$(capabilities_text)"
+}
 
 do_help() {
     send_text "$(cat <<'EOF'
@@ -205,6 +311,9 @@ do_help() {
 🧠 AI
   /ai <问题>
   直接发任意文字 = 与 AI 对话
+
+📋 帮助
+  /features  列出当前全部内置能力与限制
 
 示例：/open Safari   /run ls -la ~   /解开锁
 EOF
@@ -466,28 +575,117 @@ do_front() {
     send_text "🪟 前台应用：${front:-未知}"
 }
 
+wants_weixin_delivery() {
+    local text="$1"
+    printf '%s' "$text" | grep -Eqi '不要发给我|不用发给我|别发给我|do not send.*me' && return 1
+    printf '%s' "$text" | grep -Eqi '发给我|发送给我|发我|传给我|传我|发到.*微信|发送到.*微信|send[[:space:]]+(it[[:space:]]+)?to[[:space:]]+me|send[[:space:]]+me'
+}
+
 do_ai() {
-    local prompt="$1" out rc wrapped
+    local prompt="$1" out rc wrapped answer_file events_file send_mode=0 send_policy history context_block capability_list
     if [ -z "$prompt" ]; then
         send_text "用法：直接发文字，或 /ai <问题>"
         return
     fi
     log "ai: $prompt"
     if [ -n "${WXCTL_AI_CMD:-}" ]; then
+        log "ai primary: custom"
         out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 /bin/zsh -lc "$WXCTL_AI_CMD \"\$1\"" _ "$prompt")"
         rc=$?
     else
-        wrapped="你是用户 Mac 上的远程助手。请使用用户所用的语言，简洁回答，不要输出多余解释。用户说：$prompt"
-        out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 x ask --quick "$wrapped")"
+        if wants_weixin_delivery "$prompt"; then
+            send_mode=1
+        fi
+        log "ai weixin delivery: $send_mode"
+        if [ "$send_mode" -eq 1 ]; then
+            send_policy="
+交付要求：用户明确要求“发给我”。必须通过 x weixin 交付所有符合请求的内容，不能只在对话中返回。
+- 文本或命令结果：x weixin send --text \"...\"
+- 图片：先将图片保存为绝对路径，再执行 x weixin send --image /绝对路径
+- 文件：执行 x weixin send --file /绝对路径
+- 视频：执行 x weixin send --video /绝对路径
+- 命令结果需要作为附件时，将完整结果写入 $STATE_DIR/ai-send/ 下的绝对文件，确认文件存在且非空后发送。
+- 有多项匹配内容时逐项发送。若命令返回非零但输出包含 message_id，视为发送成功。
+- 发送成功后，最终回复以 __WX_SENT__ 单独一行开头，后面只写简短确认；不要重复发送正文，也不要再次发送文件。
+- 如果 WXCTL_DRY=1，禁止实际调用 x weixin send，只返回 dry-run 预览和 __WX_SENT__ 标记。
+- 不得调用 x weixin listen 或启动新的监听进程；只允许使用 x weixin send 发消息。"
+        else
+            send_policy="
+交付要求：除非用户在本消息中明确要求“发给我/发送给我”等，否则不要调用 x weixin send。不要调用 x weixin listen 或启动新的监听进程。"
+        fi
+        history="$(ai_context_read)"
+        if [ -n "$history" ]; then
+            context_block="以下是最近的微信对话上下文，按时间从旧到新排列：
+$history"
+        else
+            context_block="[用户] $prompt"
+        fi
+        capability_list="$(capabilities_text)"
+        wrapped="你是用户 Mac 上的远程助手，通过微信接收指令。请自行分析用户请求；需要读取信息或执行安全的 macOS/shell 操作时，直接使用可用工具完成，然后简洁报告结果。使用用户所用的语言。
+
+$context_block
+
+能力说明要求：
+- 回答“你能做什么、有什么功能、支持哪些操作”等问题时，必须如实依据下面的内置能力清单，不得声称清单之外一定具备某项内置功能。
+- 对 AI 可尝试完成的动态操作，要说明取决于权限、环境和工具；不要承诺必然成功。
+- 用户要求了解全部能力时，列出清单中的全部类别和主要功能，同时说明限制。
+
+$capability_list
+
+执行判断（必须遵守）：
+- 用户说“执行”“开始”“继续”“按这个来”“做吧”等时，先结合最近上下文中的用户消息、助手建议、命令、文件路径、执行结果和当前工作目录，确认究竟要执行什么。
+- 执行前确认：执行对象、所在位置、具体命令或工具、参数、影响范围和预期结果。
+- 只有指代唯一且上下文充分时才执行。存在多个候选、上下文缺失、目标/参数/范围不明确，或操作可能覆盖或删除数据、对外发送、修改账户、产生费用时，先用一个简短问题澄清，等待用户确认。
+- 不要猜测“这个”“刚才那个”“上面的命令”等指代的具体对象。
+- AI 自己提出的建议、示例或解释不等于用户已经授权执行；只有用户明确表示执行后才能操作。
+
+澄清规则（任何疑问都适用）：
+- 先利用只读检查、当前工作目录和最近上下文自行消歧；仍不清楚时，不执行不确定的部分，改为向用户提问。
+- 提问前先用一句话说明你已理解的内容和待确认点，再列问题。
+- 问题最多 3 个，使用 1. 2. 3. 编号；每个问题提供 a. b. c. 等互斥选项，并保留“其他/直接补充”选项。
+- 用户可能直接用文字补充，因此不要限制用户只能回复编号。结尾给出回复示例，如“可回复 1a 2b，或直接补充文字”。
+- 澄清问题作为最终回复返回；系统会通过 x weixin send 发送给用户。不要同时自行调用 x weixin send，避免重复。
+- 即使本次包含“发给我”等发送意图，澄清也优先于发送；未确认前不要发送不确定的内容。
+
+安全边界：
+- 禁止 sudo、rm -rf /、mkfs、dd if=、shutdown、reboot、halt。
+- 不要泄露密钥、令牌、密码等敏感信息。
+- 如果请求必须越过上述边界，说明无法执行并给出安全替代方案。
+
+$send_policy
+
+请处理上下文中最后一条用户消息。"
+        answer_file="$STATE_DIR/.ai.codex.answer"
+        events_file="$STATE_DIR/.ai.codex.events"
+        rm -f "$answer_file"
+        log "ai primary: codex (sandbox=${WXCTL_AI_SANDBOX:-danger-full-access})"
+        out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$events_file" 0 \
+            "${WXCTL_CODEX_BIN:-codex}" exec \
+            --skip-git-repo-check \
+            --ephemeral \
+            --color never \
+            --sandbox "${WXCTL_AI_SANDBOX:-danger-full-access}" \
+            --config 'approval_policy="never"' \
+            --output-last-message "$answer_file" \
+            "$wrapped")"
         rc=$?
-        if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
-            out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 claude -p "$prompt")"
+        if [ "$rc" -eq 0 ] && [ -s "$answer_file" ]; then
+            out="$(cat "$answer_file")"
+        else
+            out=""
+            log "ai codex failed rc=$rc; fallback to claude"
+            out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 "${WXCTL_CLAUDE_BIN:-claude}" -p "$wrapped")"
             rc=$?
         fi
     fi
     if [ -z "$out" ]; then
-        send_text "🤖 AI 无响应（exit=$rc）。请检查 x ask / claude 是否已配置。"
+        send_text "🤖 AI 无响应（exit=$rc）。请检查 codex / claude 是否已配置。"
         return
+    fi
+    if [ "$send_mode" -eq 1 ] && printf '%s' "$out" | grep -qF '__WX_SENT__'; then
+        out="$(printf '%s\n' "$out" | sed '/__WX_SENT__/d')"
+        out="$(printf '%s' "$out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [ -n "$out" ] || out="✅ 已按要求通过微信发送"
     fi
     send_text "🤖 $(trunc "$out")"
 }
@@ -510,6 +708,13 @@ _handle() {
     fi
     [ "$type" = "1" ] || return 0
     [ -n "$body" ] || return 0
+
+    ai_context_append "用户" "$body"
+
+    if asks_capabilities "$body"; then
+        do_capabilities
+        return 0
+    fi
 
     case "$body" in
         打开*)  do_open "$(printf '%s' "${body#打开}" | sed 's/^[[:space:]]*//')"; return 0 ;;
@@ -544,8 +749,9 @@ _handle() {
         /say|/朗读)                 say "$rest" >/dev/null 2>&1 & send_text "🔊 已朗读" ;;
         /clip|/剪贴板)              do_clip "$rest" ;;
         /app|/前台)                 do_front ;;
+        /features|/capabilities|/能力|/功能) do_capabilities ;;
         /ai|ai|/问)                 do_ai "$rest" ;;
-        /*)                         send_text "未知命令：${cmd}（发送 /help 查看帮助）" ;;
+        /*)                         do_ai "$body" ;;
         *)                          do_ai "$body" ;;
     esac
 }
@@ -574,7 +780,7 @@ launchd_pid() {
 
 write_plist() {
     mkdir -p "$HOME/Library/LaunchAgents"
-    local path_env="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    local path_env="$HOME/.x-cmd.root/bin:$HOME/Library/pnpm:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     cat >"$PLIST_FILE" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
