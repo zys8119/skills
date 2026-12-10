@@ -8,8 +8,10 @@ description: Control macOS remotely from WeChat via x-cmd weixin, including scre
 用 `x weixin` 的 bot 长轮询接收微信消息，交给 `scripts/wxctl` 分发执行，再用 `x weixin send` 把结果发回微信。单用户 bot 模式，只有白名单账号能下指令。
 
 ```
-微信 -> x weixin listen/react -> wxctl _handle -> macOS 动作 -> x weixin send
+微信 -> x weixin listen poll --json -> wxctl _on_json -> _handle -> macOS 动作 -> x weixin send
 ```
+
+> 注意：`x weixin react` 只在本 shell 内设置 `MSG_BODY/MSG_FROM`，不会传给外部脚本，因此这里直接用 `listen poll --json` + `jq` 解析后显式传参。
 
 脚本位置：`~/.agents/skills/wechat-pc-control/scripts/wxctl`（下文简写 `wxctl`，直接调用时用绝对路径）。
 
@@ -113,9 +115,9 @@ wxctl send "hello"     # 手动发一条微信
 
 ```bash
 x weixin login                    # 扫码登录
-x weixin react -- <cmd...>        # 长轮询并把消息交给自定义命令（MSG_BODY/MSG_FROM/MSG_TYPE）
+x weixin listen poll --json       # 长轮询输出消息 JSON（本技能使用）
+x weixin react -- <cmd...>        # 把消息交给 shell 函数/命令（仅在同一 shell 内有效）
 x weixin react --runner repl      # 直接把消息当 shell 执行（本技能不用，风险高）
 x weixin send --text/--image/--file/--video ...
-x weixin listen poll --json       # 只输出消息 JSON
 x weixin bot service start|stop|status|log
 ```

@@ -575,14 +575,45 @@ EOF
     chmod 644 "$PLIST_FILE"
 }
 
+_on_json() {
+    local raw parsed from type b64 text
+    raw="$(cat)"
+    [ -n "$raw" ] || return 0
+    parsed="$(printf '%s' "$raw" | jq -r '.[] | [
+        (.from_user_id // ""),
+        ((.item_list[0].type // 0) | tostring),
+        ((.item_list[0].text_item.text // "") | @base64)
+    ] | @tsv' 2>>"$LOG_FILE")" || {
+        log "json parse failed: $(printf '%s' "$raw" | head -c 300)"
+        return 1
+    }
+    [ -n "$parsed" ] || {
+        log "json batch empty: $(printf '%s' "$raw" | head -c 300)"
+        return 0
+    }
+    log "json batch: $(printf '%s\n' "$parsed" | wc -l | tr -d ' ') message(s)"
+    printf '%s\n' "$parsed" | while IFS=$'\t' read -r from type b64; do
+        [ -n "${from}${type}${b64}" ] || continue
+        text="$(printf '%s' "$b64" | base64 -D 2>/dev/null)"
+        [ -n "$text" ] || text="$(printf '%s' "$b64" | base64 --decode 2>/dev/null)"
+        MSG_FROM="$from" MSG_TYPE="$type" MSG_BODY="$text" "$SELF" _handle
+    done
+}
+
 _daemon() {
     echo $$ >"$PID_FILE"
     trap 'rm -f "$PID_FILE"' EXIT INT TERM
     exec >>"$LOG_FILE" 2>&1
     log "daemon start pid=$$"
     while true; do
-        x weixin react -- "$SELF" _handle
-        log "react exited rc=$?; restart in 5s"
+        x weixin listen poll --json 2>>"$LOG_FILE" | while IFS= read -r line; do
+            case "$line" in
+                \[*) printf '%s' "$line" | "$SELF" _on_json ;;
+                "") ;;
+                *) log "skip poll output: $(printf '%s' "$line" | head -c 200)" ;;
+            esac
+        done
+        log "listen poll exited rc=$?; restart in 5s"
         sleep 5
     done
 }
@@ -738,6 +769,7 @@ case "${1:-help}" in
     test)       shift; do_test "$@" ;;
     send)       shift; send_text "$*" ;;
     _handle)    _handle ;;
+    _on_json)   _on_json ;;
     _daemon)    _daemon ;;
     version|-v|--version) echo "wxctl $VERSION" ;;
     help|-h|--help|*) usage ;;
