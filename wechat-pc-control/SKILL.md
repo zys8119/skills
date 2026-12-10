@@ -121,6 +121,8 @@ AI 提示词也会携带同一份清单。回答能力问题时必须如实说�
 
 Codex 默认使用 `danger-full-access` 沙箱，以便 AI 能在用户请求下操作 macOS；可通过配置 `WXCTL_AI_SANDBOX="workspace-write"` 或 `"read-only"` 收紧权限。提示词会禁止 `sudo`、高风险破坏性命令、泄露密钥和微信监听；微信发送仅在用户明确要求时允许。
 
+为避免长轮询阻塞，Codex 默认超时上限为 `60` 秒，Claude 兜底最多运行 `30` 秒；可通过 `WXCTL_AI_TIMEOUT_CAP` 和 `WXCTL_AI_FALLBACK_TIMEOUT` 调整。涉及桌面目录的请求会先做 2 秒可访问性探测，检测到 TCC 阻塞时立即返回选项，不再让两个模型连续等待。
+
 ### “发给我”交付规则
 
 当用户明确表示“发给我”“发送给我”“发我”“传给我”或“发送到微信”等发送意图时，AI 必须提出对应的 `x weixin send` 命令，由脚本发送命令预览；用户确认后再交付符合请求的内容，而不是只在对话中返回：
@@ -227,6 +229,7 @@ wxctl send "hello"     # 手动发一条微信
 ## 限制与排查
 
 - **电脑休眠时无法接收指令**：守护进程随系统休眠暂停。需要长期远程控制时执行 `caffeinate -dis` 或把「电源适配器 > 防止电脑自动进入睡眠」设为常开，并启用网络唤醒。
+- **桌面目录读取被 TCC 阻止**：后台服务会先做 2 秒探测；无法访问时立即中止 AI 读取，避免卡住数分钟。
 - **FileVault 开机锁屏**无法用模拟键盘解锁，`/unlock` 只适用于登录后的锁屏。
 - **截屏报 could not create image from display**：给终端或 Trae 补「屏幕录制」权限（见上方设置页 deeplink），或改用 `wxctl run` 在 Terminal 中运行。
 - **解锁无效**：检查辅助功能权限；安装 `cliclick` 后重试；确认钥匙串密码正确（`wxctl password set` 重设）。

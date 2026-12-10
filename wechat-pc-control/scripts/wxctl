@@ -17,7 +17,7 @@ PLIST_FILE="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 SHOT_DIR="$STATE_DIR/shots"
 KEYCHAIN_SERVICE="wechat-pc-control"
 KEYCHAIN_ACCOUNT="unlock"
-VERSION="1.7.0"
+VERSION="1.7.1"
 
 export PATH="$HOME/.x-cmd.root/bin:$HOME/Library/pnpm:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 mkdir -p "$STATE_DIR" "$SHOT_DIR" 2>/dev/null
@@ -114,12 +114,18 @@ load_config() {
     WXCTL_ALLOW_SUDO=0
     WXCTL_AI_CMD=""
     WXCTL_AI_TIMEOUT=120
+    WXCTL_AI_TIMEOUT_CAP="${WXCTL_AI_TIMEOUT_CAP:-60}"
+    WXCTL_AI_FALLBACK_TIMEOUT="${WXCTL_AI_FALLBACK_TIMEOUT:-30}"
     WXCTL_AI_SANDBOX="${WXCTL_AI_SANDBOX:-danger-full-access}"
     WXCTL_CONTEXT_MAX_CHARS="${WXCTL_CONTEXT_MAX_CHARS:-12000}"
     WXCTL_CONFIRM_TTL="${WXCTL_CONFIRM_TTL:-900}"
     WXCTL_RUN_TIMEOUT=60
     WXCTL_MAX_OUTPUT=3500
     [ -f "$CONFIG" ] && . "$CONFIG"
+    case "$WXCTL_AI_TIMEOUT" in ''|*[!0-9]*) WXCTL_AI_TIMEOUT=120 ;; esac
+    case "$WXCTL_AI_TIMEOUT_CAP" in ''|*[!0-9]*) WXCTL_AI_TIMEOUT_CAP=60 ;; esac
+    case "$WXCTL_AI_FALLBACK_TIMEOUT" in ''|*[!0-9]*) WXCTL_AI_FALLBACK_TIMEOUT=30 ;; esac
+    [ "$WXCTL_AI_TIMEOUT" -gt "$WXCTL_AI_TIMEOUT_CAP" ] && WXCTL_AI_TIMEOUT="$WXCTL_AI_TIMEOUT_CAP"
 }
 
 owner_id() {
@@ -275,12 +281,34 @@ WXCTL_MAX_OUTPUT=3500
 # 命令超时（秒）
 WXCTL_RUN_TIMEOUT=60
 WXCTL_AI_TIMEOUT=120
+WXCTL_AI_TIMEOUT_CAP=60
+WXCTL_AI_FALLBACK_TIMEOUT=30
 EOF
     chmod 600 "$CONFIG"
     log "created config: $CONFIG (owner=${owner:-none})"
 }
 
 # ---------------------------------------------------------------- 控制动作
+
+asks_desktop_access() {
+    local text="$1"
+    printf '%s' "$text" | grep -Eqi '桌面.*(图片|照片|文件|截图)|(^|[[:space:]/~])Desktop([/[:space:]]|$)'
+}
+
+desktop_access_available() {
+    [ -d "$HOME/Desktop" ] || return 0
+    run_limited 2 "$STATE_DIR/.desktop-probe.out" 1 /bin/ls "$HOME/Desktop" >/dev/null 2>&1
+}
+
+do_desktop_permission_notice() {
+    send_text "⛔ macOS 阻止后台服务访问桌面目录，继续读取会卡住，本次 AI 尝试已中止。
+
+1. 在 Mac 上完成「完全磁盘访问」或「文件与文件夹」授权后，重新发送原请求
+2. 改用其他可访问目录的绝对路径
+3. 取消
+
+也可以直接补充具体文件路径或下一步安排。"
+}
 
 asks_capabilities() {
     local text="$1"
@@ -749,7 +777,7 @@ $send_policy
         else
             out=""
             log "ai codex failed rc=$rc; fallback to claude"
-            out="$(run_limited "${WXCTL_AI_TIMEOUT:-120}" "$STATE_DIR/.ai.out" 0 "${WXCTL_CLAUDE_BIN:-claude}" -p "$wrapped")"
+            out="$(run_limited "${WXCTL_AI_FALLBACK_TIMEOUT:-30}" "$STATE_DIR/.ai.out" 0 "${WXCTL_CLAUDE_BIN:-claude}" -p "$wrapped")"
             rc=$?
         fi
     fi
@@ -885,6 +913,11 @@ _handle() {
                 return 0
                 ;;
         esac
+    fi
+
+    if asks_desktop_access "$body" && ! desktop_access_available; then
+        do_desktop_permission_notice
+        return 0
     fi
 
     if asks_capabilities "$body"; then
