@@ -15,7 +15,7 @@ PLIST_FILE="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 SHOT_DIR="$STATE_DIR/shots"
 KEYCHAIN_SERVICE="wechat-pc-control"
 KEYCHAIN_ACCOUNT="unlock"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 export PATH="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 mkdir -p "$STATE_DIR" "$SHOT_DIR" 2>/dev/null
@@ -562,6 +562,16 @@ launchd_loaded() {
     launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1
 }
 
+launchd_running() {
+    launchctl print "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null |
+        grep -Eq '^[[:space:]]*state = running([[:space:]]|$)'
+}
+
+launchd_pid() {
+    launchctl print "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null |
+        awk '$1 == "pid" && $2 == "=" { print $3; exit }'
+}
+
 write_plist() {
     mkdir -p "$HOME/Library/LaunchAgents"
     local path_env="$HOME/.x-cmd.root/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -649,7 +659,25 @@ _daemon() {
 
 do_start() {
     ensure_config
-    if is_running || launchd_loaded; then
+    if launchd_loaded; then
+        local cur; cur="$(launchd_pid)"
+        if launchd_running; then
+            echo "✅ launchd 服务已在运行${cur:+ pid=$cur}"
+            return 0
+        fi
+        echo "launchd 服务已加载但进程未运行，正在拉起..."
+        launchctl kickstart -k "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1 || true
+        sleep 2
+        cur="$(launchd_pid)"
+        if launchd_running; then
+            echo "✅ 已重新拉起${cur:+ pid=$cur}"
+            return 0
+        fi
+        echo "❌ 服务仍未运行，最近日志：" >&2
+        tail -n 20 "$STATE_DIR/launchd.err.log" 2>/dev/null >&2
+        return 1
+    fi
+    if is_running; then
         local cur; cur="$(cat "$PID_FILE" 2>/dev/null)"
         echo "已在运行${cur:+ pid=$cur}"
         return 0
@@ -669,8 +697,13 @@ do_start() {
         echo $! >"$PID_FILE"
     fi
     sleep 2
-    if is_running; then
-        echo "✅ 已启动 pid=$(cat "$PID_FILE")"
+    if launchd_running; then
+        echo "✅ 已安装 launchd 服务并启动 pid=$(launchd_pid)"
+        echo "登录自启: RunAtLoad=true；失败重生: KeepAlive=true"
+        echo "plist: $PLIST_FILE"
+        echo "日志: $LOG_FILE"
+    elif is_running; then
+        echo "✅ 已启动（非 launchd）pid=$(cat "$PID_FILE")"
         echo "日志: $LOG_FILE"
     else
         echo "❌ 启动失败，最近日志：" >&2
@@ -678,6 +711,11 @@ do_start() {
         tail -n 20 "$STATE_DIR/launchd.err.log" 2>/dev/null >&2
         return 1
     fi
+}
+
+do_ensure_service() {
+    ensure_config
+    do_start
 }
 
 do_stop() {
@@ -704,7 +742,9 @@ do_cli_status() {
     echo "配置: ${CONFIG}（$( [ -f "$CONFIG" ] && echo 存在 || echo 未初始化 )）"
     echo "白名单: ${WXCTL_ALLOW:-<自动使用 owner user_id>}"
     echo "owner: $(owner_id)"
-    if is_running; then
+    if launchd_running; then
+        echo "守护: 运行中 pid=$(launchd_pid)（launchd）"
+    elif is_running; then
         echo "守护: 运行中 pid=$(cat "$PID_FILE")"
     elif launchd_loaded; then
         echo "守护: launchd 已加载（进程启动中）"
@@ -771,6 +811,7 @@ wxctl $VERSION - 通过微信远程控制 macOS
   wxctl login                微信扫码登录（透传 x weixin login）
   wxctl password set         把解锁密码存入 macOS 钥匙串
   wxctl allow <sender_id>    追加白名单
+  wxctl ensure-service      幂等安装并确保 launchd 登录自启、失败重生
   wxctl start|stop|restart   启停后台守护进程（launchd，登录自启）
   wxctl run                  前台运行（在已授权的终端窗口中使用）
   wxctl status               查看运行状态与最近日志
@@ -789,6 +830,7 @@ case "${1:-help}" in
     login)      x weixin login ;;
     password)   shift; do_password "$@" ;;
     allow)      shift; do_allow "$@" ;;
+    ensure|ensure-service) do_ensure_service ;;
     start)      do_start ;;
     stop)       do_stop ;;
     restart)    do_stop; do_start ;;

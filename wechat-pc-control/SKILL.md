@@ -1,6 +1,6 @@
 ---
 name: wechat-pc-control
-description: Control macOS remotely from WeChat via x-cmd weixin, including screenshots, lock and unlock, launching apps, shell, volume and AI chat. Use when the user asks for WeChat remote PC control or 微信远程控制电脑. Do not use for plain messaging.
+description: Control macOS remotely from WeChat via x-cmd weixin, including screenshots, lock and unlock, launching apps, shell, volume and AI chat; automatically provisions a login-starting, auto-restarting launchd service. Use when the user asks for WeChat remote PC control or 微信远程控制电脑. Do not use for plain messaging.
 ---
 
 # 微信远程控制电脑
@@ -15,9 +15,28 @@ description: Control macOS remotely from WeChat via x-cmd weixin, including scre
 
 脚本位置：`~/.agents/skills/wechat-pc-control/scripts/wxctl`（下文简写 `wxctl`，直接调用时用绝对路径）。
 
-## 部署步骤
+## 使用技能时必须先确保服务
 
-首次使用时依次执行：
+每次决定使用本技能时，先执行下面的幂等命令，再处理用户请求。它会在需要时初始化配置、安装 LaunchAgent，并确保服务处于运行状态；已正确运行时不会重复安装。
+
+```bash
+WXCTL=~/.agents/skills/wechat-pc-control/scripts/wxctl
+chmod +x "$WXCTL"
+"$WXCTL" ensure-service
+```
+
+这是本技能的标准使用流程，不要只把安装命令交给用户。服务创建后持久生效：
+
+- `RunAtLoad=true`：用户登录 macOS 后自动启动。
+- `KeepAlive=true`：进程异常退出后由 launchd 自动拉起。
+- `ThrottleInterval=10`：异常连续退出时，两次拉起至少间隔 10 秒，避免失控重启。
+- plist：`~/Library/LaunchAgents/com.wechat-pc-control.wxctl.plist`。
+
+`ensure-service` 失败时，根据输出完成 `x weixin login` 或权限配置；如果执行环境禁止写入 `~/Library/LaunchAgents` 或调用 `launchctl`，明确报告该阻塞，不要假称服务已经安装。
+
+## 首次配置
+
+登录微信和可选密码仍需完成一次；服务安装与启动由上面的 `ensure-service` 自动处理：
 
 ```bash
 WXCTL=~/.agents/skills/wechat-pc-control/scripts/wxctl
@@ -26,18 +45,15 @@ chmod +x "$WXCTL"
 # 1. 微信扫码登录（已登录可跳过）
 x weixin login
 
-# 2. 初始化配置（白名单默认取 owner user_id）
-"$WXCTL" init
-
-# 3. 可选：把解锁密码存入 macOS 钥匙串，供 /unlock 使用
+# 2. 可选：把解锁密码存入 macOS 钥匙串，供 /unlock 使用
 "$WXCTL" password set
 
-# 4. 启动守护进程并确认
-"$WXCTL" start
+# 3. 安装、启动并确认 launchd 服务
+"$WXCTL" ensure-service
 "$WXCTL" status
 ```
 
-`start` 通过 launchd LaunchAgent 运行，登录后自动拉起；`stop` 会卸载并删除 plist。若 launchd 进程缺少屏幕录制/辅助功能权限，改用已授权终端窗口执行 `"$WXCTL" run` 前台运行（保持窗口不关）。
+`ensure-service` 和 `start` 都通过 launchd LaunchAgent 运行，登录后自动拉起；`stop` 会卸载并删除 plist。若 launchd 进程缺少屏幕录制/辅助功能权限，改用已授权终端窗口执行 `"$WXCTL" run` 前台运行（保持窗口不关）。
 
 启动后让用户在微信里给 bot 发一条 `帮助`，收到命令表即表示链路打通。
 
@@ -92,6 +108,7 @@ launchd 后台进程的 TCC 归属是 `bash`/`screencapture`，若授权列表�
 ## 运维
 
 ```bash
+wxctl ensure-service   # 每次使用技能先执行；幂等安装并拉起
 wxctl status           # 状态 + 最近日志
 wxctl log 100          # 查看日志
 wxctl restart          # 改配置后重启
