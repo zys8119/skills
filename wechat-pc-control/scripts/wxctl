@@ -11,12 +11,13 @@ CONFIG="${WXCTL_CONFIG:-$HOME/.config/wechat-pc-control/config}"
 PID_FILE="$STATE_DIR/wxctl.pid"
 LOG_FILE="$STATE_DIR/wxctl.log"
 AI_CONTEXT_FILE="$STATE_DIR/ai-context.log"
+PENDING_ACTION_FILE="$STATE_DIR/pending-action"
 PLIST_LABEL="com.wechat-pc-control.wxctl"
 PLIST_FILE="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 SHOT_DIR="$STATE_DIR/shots"
 KEYCHAIN_SERVICE="wechat-pc-control"
 KEYCHAIN_ACCOUNT="unlock"
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 export PATH="$HOME/.x-cmd.root/bin:$HOME/Library/pnpm:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 mkdir -p "$STATE_DIR" "$SHOT_DIR" 2>/dev/null
@@ -51,6 +52,63 @@ ai_context_read() {
     tail -c "$max" "$AI_CONTEXT_FILE" 2>/dev/null
 }
 
+pending_action_save() {
+    local sender="$1" command="$2"
+    [ -n "$sender" ] && [ -n "$command" ] || return 1
+    printf '%s\n%s\n%s\n' "$sender" "$(date +%s)" "$command" >"$PENDING_ACTION_FILE" 2>/dev/null || return 1
+    chmod 600 "$PENDING_ACTION_FILE" 2>/dev/null
+}
+
+pending_action_read() {
+    PENDING_SENDER=""
+    PENDING_CREATED=""
+    PENDING_COMMAND=""
+    [ -s "$PENDING_ACTION_FILE" ] || return 1
+    {
+        IFS= read -r PENDING_SENDER
+        IFS= read -r PENDING_CREATED
+        PENDING_COMMAND="$(cat)"
+    } <"$PENDING_ACTION_FILE"
+    [ -n "$PENDING_SENDER" ] && [ -n "$PENDING_CREATED" ] && [ -n "$PENDING_COMMAND" ]
+}
+
+pending_action_clear() {
+    rm -f "$PENDING_ACTION_FILE"
+}
+
+action_command_allowed() {
+    local command="$1"
+    [ -n "$command" ] || return 1
+    case "$command" in
+        *$'\n'*|*$'\r'*|*';'*|*'&&'*|*'||'*|*'|'*|*'>'*|*'<'*|*'`'*|*'$('*) return 1 ;;
+    esac
+    if [ "${WXCTL_ALLOW_SUDO:-0}" != "1" ] && printf '%s' "$command" | grep -qiE '(^|[[:space:]])sudo([[:space:]]|$)'; then
+        return 1
+    fi
+    case "$command" in
+        *"rm -rf /"*|*"mkfs"*|*"dd if="*|*"shutdown"*|*"reboot"*|*"halt"*|*"x weixin listen"*|*"wxctl _daemon"*|*"wxctl run"*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+extract_action_command() {
+    printf '%s\n' "$1" | awk '
+        /^__WXCTL_ACTION_BEGIN__[[:space:]]*$/ { in_action = 1; next }
+        /^__WXCTL_ACTION_END__[[:space:]]*$/ && in_action { exit }
+        in_action { print }
+    ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sed '/^$/d'
+}
+
+strip_action_block() {
+    printf '%s\n' "$1" | awk '
+        /^__WXCTL_ACTION_BEGIN__[[:space:]]*$/ { skip = 1; next }
+        /^__WXCTL_ACTION_END__[[:space:]]*$/ && skip { skip = 0; next }
+        !skip { print }
+    ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 load_config() {
     WXCTL_ALLOW=""
     WXCTL_ALLOW_SUDO=0
@@ -58,6 +116,7 @@ load_config() {
     WXCTL_AI_TIMEOUT=120
     WXCTL_AI_SANDBOX="${WXCTL_AI_SANDBOX:-danger-full-access}"
     WXCTL_CONTEXT_MAX_CHARS="${WXCTL_CONTEXT_MAX_CHARS:-12000}"
+    WXCTL_CONFIRM_TTL="${WXCTL_CONFIRM_TTL:-900}"
     WXCTL_RUN_TIMEOUT=60
     WXCTL_MAX_OUTPUT=3500
     [ -f "$CONFIG" ] && . "$CONFIG"
@@ -207,6 +266,9 @@ WXCTL_AI_SANDBOX="danger-full-access"
 # AI 可读取的最近微信上下文最大字符数
 WXCTL_CONTEXT_MAX_CHARS=12000
 
+# 待执行命令确认有效期（秒）
+WXCTL_CONFIRM_TTL=900
+
 # 单条回复最大字符数
 WXCTL_MAX_OUTPUT=3500
 
@@ -259,7 +321,8 @@ capabilities_text() {
 - 默认使用 Codex，失败、超时或空响应时由 Claude 兜底
 - 可读取最近微信上下文，分析请求并调用安全的 macOS/shell 工具
 - 执行前会确认对象、命令、参数和范围；不清楚时发送 1/2/3 + a/b/c 选项式问题
-- 用户明确说“发给我”时，可通过 x weixin 发送文本、图片、文件或视频
+- 有副作用的命令先预览，用户回复“同意执行”后才执行
+- 用户明确说“发给我”时，预览并确认后通过 x weixin 发送文本、图片、文件或视频
 
 6. 服务与安全
 - launchd 登录自启，异常退出自动拉起
@@ -311,6 +374,8 @@ do_help() {
 🧠 AI
   /ai <问题>
   直接发任意文字 = 与 AI 对话
+  有副作用操作会先发命令预览
+  回复「同意执行」执行 /「取消」放弃
 
 📋 帮助
   /features  列出当前全部内置能力与限制
@@ -582,7 +647,7 @@ wants_weixin_delivery() {
 }
 
 do_ai() {
-    local prompt="$1" out rc wrapped answer_file events_file send_mode=0 send_policy history context_block capability_list
+    local prompt="$1" out rc wrapped answer_file events_file send_mode=0 send_policy history context_block capability_list action_command action_explanation preview_note
     if [ -z "$prompt" ]; then
         send_text "用法：直接发文字，或 /ai <问题>"
         return
@@ -599,14 +664,13 @@ do_ai() {
         log "ai weixin delivery: $send_mode"
         if [ "$send_mode" -eq 1 ]; then
             send_policy="
-交付要求：用户明确要求“发给我”。必须通过 x weixin 交付所有符合请求的内容，不能只在对话中返回。
+交付要求：用户明确要求“发给我”。需要发送内容时，不要自行执行发送，改为在命令执行确认区提出一条 x weixin send 命令，由系统发送预览并等待用户确认。
 - 文本或命令结果：x weixin send --text \"...\"
 - 图片：先将图片保存为绝对路径，再执行 x weixin send --image /绝对路径
 - 文件：执行 x weixin send --file /绝对路径
 - 视频：执行 x weixin send --video /绝对路径
 - 命令结果需要作为附件时，将完整结果写入 $STATE_DIR/ai-send/ 下的绝对文件，确认文件存在且非空后发送。
 - 有多项匹配内容时逐项发送。若命令返回非零但输出包含 message_id，视为发送成功。
-- 发送成功后，最终回复以 __WX_SENT__ 单独一行开头，后面只写简短确认；不要重复发送正文，也不要再次发送文件。
 - 如果 WXCTL_DRY=1，禁止实际调用 x weixin send，只返回 dry-run 预览和 __WX_SENT__ 标记。
 - 不得调用 x weixin listen 或启动新的监听进程；只允许使用 x weixin send 发消息。"
         else
@@ -621,7 +685,7 @@ $history"
             context_block="[用户] $prompt"
         fi
         capability_list="$(capabilities_text)"
-        wrapped="你是用户 Mac 上的远程助手，通过微信接收指令。请自行分析用户请求；需要读取信息或执行安全的 macOS/shell 操作时，直接使用可用工具完成，然后简洁报告结果。使用用户所用的语言。
+        wrapped="你是用户 Mac 上的远程助手，通过微信接收指令。请自行分析用户请求；只读检查和信息收集可以直接执行。任何有副作用的操作必须先生成命令预览，等待用户确认后再执行。使用用户所用的语言。
 
 $context_block
 
@@ -631,6 +695,17 @@ $context_block
 - 用户要求了解全部能力时，列出清单中的全部类别和主要功能，同时说明限制。
 
 $capability_list
+
+命令执行确认（必须遵守）：
+- 对有副作用的操作，例如发送内容、打开或退出应用、修改文件、运行 shell、锁屏、修改系统设置，不要直接执行。先完成必要的只读检查，再输出且只输出一条可执行的完整命令。
+- 命令必须放在下面两个标记之间，标记各占一行，命令只有一行：
+__WXCTL_ACTION_BEGIN__
+x weixin send --file /绝对路径/文件名
+__WXCTL_ACTION_END__
+- 命令中禁止使用 ;、&&、||、管道、重定向、反引号和 $()；需要多个步骤时一次只提出一个命令。
+- 文件发送前先确认路径存在且非空；路径尽量用绝对路径并正确引用。示例路径可用 ~/Downloads/report.pdf。
+- 系统会发送命令预览；只有用户回复“同意执行”后才执行。用户回复“取消”则放弃。
+- 不要在确认前调用 x weixin send，也不要在命令区外重复完整命令。
 
 执行判断（必须遵守）：
 - 用户说“执行”“开始”“继续”“按这个来”“做吧”等时，先结合最近上下文中的用户消息、助手建议、命令、文件路径、执行结果和当前工作目录，确认究竟要执行什么。
@@ -682,12 +757,99 @@ $send_policy
         send_text "🤖 AI 无响应（exit=$rc）。请检查 codex / claude 是否已配置。"
         return
     fi
+    action_command="$(extract_action_command "$out")"
+    if [ -n "$action_command" ]; then
+        if ! action_command_allowed "$action_command"; then
+            send_text "⛔ 命令被安全策略拒绝，未保存也未执行：
+$action_command"
+            return
+        fi
+        if [ "${WXCTL_DRY:-0}" = "1" ]; then
+            send_text "🤖 dry-run 待执行命令
+
+\`\`\`bash
+$action_command
+\`\`\`
+
+测试模式不会保存或执行该命令。"
+            return
+        fi
+        if ! pending_action_save "${MSG_FROM:-$(owner_id)}" "$action_command"; then
+            send_text "❌ 无法保存待执行命令，请稍后重试。"
+            return
+        fi
+        action_explanation="$(strip_action_block "$out")"
+        preview_note="回复“同意执行”立即执行；回复“取消”放弃。"
+        case "$action_command" in
+            x\ weixin\ send\ --file\ *)
+                preview_note="$preview_note
+
+说明：文件路径必须存在；首次使用先执行 x weixin login 扫码登录；加 --fp 可记录发送历史。"
+                ;;
+        esac
+        send_text "🤖 待执行命令
+
+$action_explanation
+
+\`\`\`bash
+$action_command
+\`\`\`
+
+$preview_note"
+        return
+    fi
     if [ "$send_mode" -eq 1 ] && printf '%s' "$out" | grep -qF '__WX_SENT__'; then
         out="$(printf '%s\n' "$out" | sed '/__WX_SENT__/d')"
         out="$(printf '%s' "$out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         [ -n "$out" ] || out="✅ 已按要求通过微信发送"
     fi
     send_text "🤖 $(trunc "$out")"
+}
+
+do_confirm_pending() {
+    local sender="$1" now age ttl outfile out rc
+    pending_action_read || return 1
+    now="$(date +%s)"
+    ttl="${WXCTL_CONFIRM_TTL:-900}"
+    case "$ttl" in ''|*[!0-9]*) ttl=900 ;; esac
+    age=$((now - PENDING_CREATED))
+    if [ "$age" -lt 0 ] || [ "$age" -gt "$ttl" ]; then
+        pending_action_clear
+        send_text "⌛ 待执行命令已过期，请重新发起请求。"
+        return 0
+    fi
+    if [ "$sender" != "$PENDING_SENDER" ]; then
+        pending_action_clear
+        send_text "⛔ 待执行命令不属于当前发送者，已取消。"
+        return 0
+    fi
+    if ! action_command_allowed "$PENDING_COMMAND"; then
+        pending_action_clear
+        send_text "⛔ 待执行命令未通过安全校验，已取消。"
+        return 0
+    fi
+    pending_action_clear
+    if [ "${WXCTL_DRY:-0}" = "1" ]; then
+        send_text "[dry] 同意执行：$PENDING_COMMAND"
+        return 0
+    fi
+    log "confirmed action: $PENDING_COMMAND"
+    outfile="$STATE_DIR/.confirmed-action.out"
+    out="$(run_limited "${WXCTL_RUN_TIMEOUT:-60}" "$outfile" 1 /bin/zsh -lc "$PENDING_COMMAND")"
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q '"message_id"'; then
+        rc=0
+    fi
+    [ -n "$out" ] || out="(无输出)"
+    if [ "$rc" -eq 0 ]; then
+        send_text "✅ 已执行确认命令
+
+$(trunc "$out")"
+    else
+        send_text "❌ 确认命令执行失败（exit=$rc）
+
+$(trunc "$out")"
+    fi
 }
 
 # ---------------------------------------------------------------- 消息分发
@@ -710,6 +872,20 @@ _handle() {
     [ -n "$body" ] || return 0
 
     ai_context_append "用户" "$body"
+
+    if [ -s "$PENDING_ACTION_FILE" ]; then
+        case "$body" in
+            取消|取消执行|不用了|不执行)
+                pending_action_clear
+                send_text "✅ 已取消待执行命令"
+                return 0
+                ;;
+            同意执行|确认执行)
+                do_confirm_pending "$sender"
+                return 0
+                ;;
+        esac
+    fi
 
     if asks_capabilities "$body"; then
         do_capabilities
