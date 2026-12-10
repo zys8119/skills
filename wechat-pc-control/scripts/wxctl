@@ -345,7 +345,13 @@ do_lock() {
 }
 
 do_unlock() {
-    local pw="${1:-}" sc="$STATE_DIR/unlock.scpt" rc
+    local pw="${1:-}" sc="$STATE_DIR/unlock.scpt" rc i
+    # 兼容自然语言：解锁屏幕，密码是xxx / 解锁 密码:xxx
+    pw="$(printf '%s' "$pw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e 's/^屏幕//' -e 's/^锁屏//' \
+        -e 's/^[，,、:：。.；;]*//' \
+        -e 's/^密码是//' -e 's/^密码为//' -e 's/^密码//' -e 's/^是//' \
+        -e 's/^[，,、:：[:space:]]*//' -e 's/[。.[:space:]]*$//')"
     if [ -z "$pw" ]; then
         pw="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || true)"
     fi
@@ -376,12 +382,12 @@ APPLESCRIPT
         send_text "❌ 解锁指令执行失败（exit=$rc）。请检查「辅助功能」权限，或安装 cliclick：brew install cliclick"
         return
     fi
-    sleep 1
-    if screen_locked; then
-        send_text "⚠️ 已发送解锁指令但仍检测到锁屏。请检查「系统设置 > 隐私与安全性 > 辅助功能」授权；FileVault 开机锁屏无法用此方式解锁。"
-    else
-        send_text "🔓 已解锁"
-    fi
+    # 密码输完后系统需要一点时间完成登录，最多等 5s
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 0.5
+        screen_locked || { send_text "🔓 已解锁"; return; }
+    done
+    send_text "⚠️ 已发送解锁指令但仍检测到锁屏。请检查密码是否正确（wxctl password set 重设）及「辅助功能」授权；FileVault 开机锁屏无法用此方式解锁。"
 }
 
 do_wake() {
