@@ -32,6 +32,10 @@ chmod +x "$WXCTL"
 - `ThrottleInterval=10`：异常连续退出时，两次拉起至少间隔 10 秒，避免失控重启。
 - plist：`~/Library/LaunchAgents/com.wechat-pc-control.wxctl.plist`。
 
+**首次启动自动授权**：守护进程启动时若标记文件 `~/.local/state/wechat-pc-control/.perms-requested` 不存在，会自动执行 `wxctl perms request`：检查屏幕录制、辅助功能、完全磁盘访问、文档/桌面/下载、自动化、麦克风，能弹窗的直接弹窗，缺失项自动打开对应系统设置面板，结果写入 `perms-last.txt`。此后每次启动只做静默复检（覆盖 `perms-last.txt`），不再打扰。
+
+想重新走一遍自动授权：`rm ~/.local/state/wechat-pc-control/.perms-requested && wxctl restart`，或直接 `wxctl perms request`。
+
 `ensure-service` 失败时，根据输出完成 `x weixin login` 或权限配置；如果执行环境禁止写入 `~/Library/LaunchAgents` 或调用 `launchctl`，明确报告该阻塞，不要假称服务已经安装。
 
 ## 首次配置
@@ -59,20 +63,59 @@ x weixin login
 
 ### 必需的 macOS 权限
 
-在「系统设置 > 隐私与安全性」中，为运行本服务的应用（Trae / 终端）授权：
+| 权限 | 用途 | 申请方式 |
+| --- | --- | --- |
+| 屏幕录制 | `/shot` 截屏 | 可脚本弹窗（`CGRequestScreenCaptureAccess`） |
+| 辅助功能 | `/unlock`、`/lock`、`/type` 按键模拟 | 打开设置页手动勾选 |
+| 完全磁盘访问 | 读取其他 App 数据、TCC.db、系统受保护目录 | 只能手动开关 + 管理员密码，无弹窗 API |
+| 文档 / 桌面 / 下载 | AI 或 `/run` 读取个人目录 | 首次访问时系统弹窗 |
+| 自动化（Apple Events） | System Events 快捷键、读前台应用、退出应用 | 首次发送 AppleEvent 时系统弹窗 |
+| 麦克风（可选） | 录音类需求 | 首次请求时系统弹窗 |
 
-- **屏幕录制** — `/shot` 截屏
-- **辅助功能** — `/unlock`、`/type`、`/lock` 的按键模拟
-- 首次调用可能弹窗，允许即可；`/unlock` 若被拦截，安装 `brew install cliclick` 可提高成功率
+`/unlock` 若被拦截，安装 `brew install cliclick` 可提高成功率。
+
+#### 授权对象由「谁拉起进程」决定
+
+| 启动方式 | 要授权的程序 | 设置列表里显示 |
+| --- | --- | --- |
+| `ensure-service` / `start`（launchd，默认常驻） | `/bin/bash` | **bash** |
+| 在 Trae 终端里 `wxctl run` | Trae.app | **Trae** |
+| 在 Terminal.app 里 `wxctl run` | Terminal.app | **终端** |
+
+`screencapture`、`osascript`、`python3` 等子进程都继承该身份，不用单独授权；自动化权限分两级：发送方（上表的程序）与目标应用（System Events、微信、Safari 等）各自授权。
+
+launchd 方式在授权列表里找不到 bash 时：点 `+` → `Cmd+Shift+G` → 输入 `/bin/bash` 添加。
+
+#### 一键检查与申请
+
+```bash
+wxctl perms            # 只检查：输出当前 TCC 归属与各项权限状态
+wxctl perms request    # 检查 + 触发可自动申请的授权，并自动打开对应系统设置面板
+```
+
+示例输出：
+
+```text
+🔐 权限自检（TCC 归属：/bin/bash（launchd 后台））
+✅ 屏幕录制
+✅ 辅助功能
+❌ 完全磁盘访问（需手动开关，无弹窗 API）
+✅ 文档/桌面/下载
+✅ 自动化（System Events）
+⚠️ 麦克风：未决定
+```
+
+注意：完全磁盘访问只能手动勾选并输入管理员密码；FDA 和屏幕录制变更后需重启对应程序才生效，改完重新执行 `wxctl perms` 复检。
+
+服务首次启动时会自动执行一次 `wxctl perms request`（见上文「首次启动自动授权」），后续启动只静默复检。
 
 打开对应设置页：
 
 ```bash
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
 ```
-
-launchd 后台进程的 TCC 归属是 `bash`/`screencapture`，若授权列表里找不到它，用 `wxctl run` 在 Terminal.app 中运行（Terminal 已授权即可）。
 
 ## 微信端命令
 
@@ -218,20 +261,22 @@ AI 遇到任何疑问时，应先利用只读检查、当前目录和最近上�
 ```bash
 wxctl ensure-service   # 每次使用技能先执行；幂等安装并拉起
 wxctl status           # 状态 + 最近日志
+wxctl perms [request]  # 一键检查/申请全部 macOS 权限（按当前 TCC 归属）
 wxctl log 100          # 查看日志
 wxctl restart          # 改配置后重启
 wxctl test /status     # 本地 dry-run，不发微信
 wxctl send "hello"     # 手动发一条微信
 ```
 
-日志、AI 上下文与截图：`~/.local/state/wechat-pc-control/`（`wxctl.log`、`ai-context.log`、`launchd.err.log`、`shots/`）。截图保留最近 20 张。
+日志、AI 上下文与截图：`~/.local/state/wechat-pc-control/`（`wxctl.log`、`ai-context.log`、`perms-last.txt`、`launchd.err.log`、`shots/`）。截图保留最近 20 张。
 
 ## 限制与排查
 
 - **电脑休眠时无法接收指令**：守护进程随系统休眠暂停。需要长期远程控制时执行 `caffeinate -dis` 或把「电源适配器 > 防止电脑自动进入睡眠」设为常开，并启用网络唤醒。
 - **桌面目录读取被 TCC 阻止**：后台服务会先做 2 秒探测；无法访问时立即中止 AI 读取，避免卡住数分钟。
 - **FileVault 开机锁屏**无法用模拟键盘解锁，`/unlock` 只适用于登录后的锁屏。
-- **截屏报 could not create image from display**：给终端或 Trae 补「屏幕录制」权限（见上方设置页 deeplink），或改用 `wxctl run` 在 Terminal 中运行。
+- **截屏报 could not create image from display**：先执行 `wxctl perms` 看当前 TCC 归属并补「屏幕录制」授权（launchd 下授权对象是 bash）；也可改用 `wxctl run` 在已授权终端中运行。
+- **给错程序授权**：授权对象取决于启动方式（`wxctl perms` 第一行会显示）；给 Trae 授权不会传给 launchd 的 bash 进程，反之亦然。
 - **解锁无效**：检查辅助功能权限；安装 `cliclick` 后重试；确认钥匙串密码正确（`wxctl password set` 重设）。
 - **收不到消息**：`x weixin --cfg get` 确认 `bot_token`/`user_id`；日志若提示 context_token 为空，先在微信里给 bot 发一条消息完成绑定；必要时 `x weixin login` 重新扫码。
 - **发送提示 Failed 但带 message_id**：新版接口返回 `{"message_id":...}`，旧版 CLI 会误判；`wxctl` 已兼容为成功。

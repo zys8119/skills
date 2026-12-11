@@ -288,6 +288,166 @@ EOF
     log "created config: $CONFIG (owner=${owner:-none})"
 }
 
+# ---------------------------------------------------------------- 权限自检
+
+# 当前进程的 TCC 归属。授权对象跟着「谁拉起进程」走：
+#   launchd 后台服务 -> /bin/bash（设置里显示 bash）
+#   Trae 终端前台运行 -> Trae.app
+#   Terminal.app 前台运行 -> Terminal
+tcc_identity() {
+    local p=$$ comm
+    while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+        comm="$(ps -o comm= -p "$p" 2>/dev/null)"
+        case "$comm" in
+            *Trae*)              echo "Trae.app"; return ;;
+            */Terminal|*/iTerm2) echo "${comm##*/}"; return ;;
+        esac
+        p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+    done
+    echo "/bin/bash（launchd 后台）"
+}
+
+# 屏幕录制：check 只查询，request 会在未授权时弹窗并登记到设置列表
+# 必须用系统 /usr/bin/python3：Homebrew python 会被 TCC 当成另一个身份而误报未授权
+cg_perm() {
+    /usr/bin/python3 - "${1:-check}" <<'PY' 2>/dev/null
+import ctypes, sys
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+cg.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+if sys.argv[1] == "request" and not cg.CGPreflightScreenCaptureAccess():
+    cg.CGRequestScreenCaptureAccess()
+print("1" if cg.CGPreflightScreenCaptureAccess() else "0")
+PY
+}
+
+# 辅助功能
+ax_perm() {
+    /usr/bin/python3 - <<'PY' 2>/dev/null
+import ctypes
+app = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+app.AXIsProcessTrusted.restype = ctypes.c_bool
+print("1" if app.AXIsProcessTrusted() else "0")
+PY
+}
+
+# 完全磁盘访问：能读 TCC.db 即有权限（FDA 没有弹窗 API，只能手动开关）
+fda_perm() {
+    sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" 'select count(*) from access;' >/dev/null 2>&1
+}
+
+# 文档 / 桌面 / 下载（读取时会触发系统授权弹窗）
+dirs_perm() {
+    ls "$HOME/Documents" >/dev/null 2>&1 &&
+        ls "$HOME/Desktop" >/dev/null 2>&1 &&
+        ls "$HOME/Downloads" >/dev/null 2>&1
+}
+
+# 自动化 Apple Events（System Events 为目标应用）
+automation_perm() {
+    osascript -e 'tell application "System Events" to count processes' >/dev/null 2>&1
+}
+
+# 麦克风：0 未决定 / 1 限制 / 2 拒绝 / 3 允许；无系统 swift 时输出空
+mic_status() {
+    [ -x /usr/bin/swift ] || return 0
+    /usr/bin/swift -e 'import AVFoundation; print(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)' 2>/dev/null | tail -n 1
+}
+
+# 首次启动自动检查并申请权限；只触发一次，之后每次启动只做静默复检
+perms_bootstrap() {
+    local marker="$STATE_DIR/.perms-requested" report="$STATE_DIR/perms-last.txt"
+    if [ -f "$marker" ]; then
+        ( do_perms check >"$report" 2>&1 ) &
+        return 0
+    fi
+    : >"$marker"
+    log "first run: 检查并申请 macOS 权限"
+    (
+        do_perms request >"$report" 2>&1
+        log "perms first-run: $(tr '\n' '|' <"$report" 2>/dev/null | cut -c1-600)"
+    ) &
+}
+
+do_perms() {
+    local mode="${1:-check}" id sr ax fda dirs auto mic opened=0
+    id="$(tcc_identity)"
+    sr="$(cg_perm check)"; ax="$(ax_perm)"
+    fda_perm && fda=1 || fda=0
+    dirs_perm && dirs=1 || dirs=0
+    automation_perm && auto=1 || auto=0
+    mic="$(mic_status)"
+
+    echo "🔐 权限自检（TCC 归属：${id}）"
+    [ "$sr" = "1" ] && echo "✅ 屏幕录制" || echo "❌ 屏幕录制"
+    [ "$ax" = "1" ] && echo "✅ 辅助功能" || echo "❌ 辅助功能"
+    [ "$fda" = "1" ] && echo "✅ 完全磁盘访问" || echo "❌ 完全磁盘访问（需手动开关，无弹窗 API）"
+    [ "$dirs" = "1" ] && echo "✅ 文档/桌面/下载" || echo "❌ 文档/桌面/下载"
+    [ "$auto" = "1" ] && echo "✅ 自动化（System Events）" || echo "❌ 自动化（System Events）"
+    case "$mic" in
+        3) echo "✅ 麦克风" ;;
+        0) echo "⚠️ 麦克风：未决定" ;;
+        2) echo "❌ 麦克风：已拒绝" ;;
+        1) echo "❌ 麦克风：受限" ;;
+    esac
+
+    if [ "$mode" != "request" ]; then
+        echo
+        echo "申请/重新触发：wxctl perms request"
+        return 0
+    fi
+
+    local manual=""
+    if [ "$sr" != "1" ]; then
+        cg_perm request >/dev/null
+        open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" 2>/dev/null
+        opened=1
+        manual="${manual}• 屏幕录制：勾选「${id}」后重启该程序才生效
+"
+    fi
+    if [ "$ax" != "1" ]; then
+        open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" 2>/dev/null
+        opened=1
+        manual="${manual}• 辅助功能：勾选「${id}」
+"
+    fi
+    if [ "$fda" != "1" ]; then
+        open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" 2>/dev/null
+        opened=1
+        manual="${manual}• 完全磁盘访问：勾选「${id}」并输入管理员密码；列表没有就点 + 添加 /bin/bash 或对应 App
+"
+    fi
+    if [ "$dirs" != "1" ]; then
+        ls "$HOME/Documents" >/dev/null 2>&1
+        ls "$HOME/Desktop" >/dev/null 2>&1
+        ls "$HOME/Downloads" >/dev/null 2>&1
+        manual="${manual}• 文档/桌面/下载：在弹窗中点「允许」
+"
+    fi
+    if [ "$auto" != "1" ]; then
+        osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true' >/dev/null 2>&1
+        manual="${manual}• 自动化：在「${id}」想要控制 System Events 的弹窗中点「好」
+"
+    fi
+    if [ "$mic" = "0" ] && [ -x /usr/bin/swift ]; then
+        /usr/bin/swift -e 'import AVFoundation
+let s = DispatchSemaphore(value: 0)
+AVCaptureDevice.requestAccess(for: .audio) { _ in s.signal() }
+_ = s.wait(timeout: .now() + 20)' >/dev/null 2>&1
+        manual="${manual}• 麦克风：在弹窗中点「允许」
+"
+    fi
+    echo
+    if [ -n "$manual" ]; then
+        echo "需要你在系统弹窗/设置里确认："
+        printf '%s' "$manual"
+        [ "$opened" = "1" ] && echo "（已自动打开对应的系统设置面板）"
+        echo "完成后重新执行 wxctl perms 复检；FDA/屏幕录制变更后需重启对应程序。"
+    else
+        echo "全部已授权，无需操作。"
+    fi
+}
+
 # ---------------------------------------------------------------- 控制动作
 
 asks_desktop_access() {
@@ -1059,6 +1219,7 @@ _daemon() {
     trap 'rm -f "$PID_FILE"' EXIT INT TERM
     exec >>"$LOG_FILE" 2>&1
     log "daemon start pid=$$"
+    perms_bootstrap
     while true; do
         x weixin listen poll --json 2>>"$LOG_FILE" | while IFS= read -r line; do
             case "$line" in
@@ -1130,7 +1291,8 @@ do_start() {
 
 do_ensure_service() {
     ensure_config
-    do_start
+    do_start || return $?
+    echo "提示：首次启动会自动检查并申请 macOS 权限（随时可用 wxctl perms 复检）"
 }
 
 do_stop() {
@@ -1230,6 +1392,7 @@ wxctl $VERSION - 通过微信远程控制 macOS
   wxctl start|stop|restart   启停后台守护进程（launchd，登录自启）
   wxctl run                  前台运行（在已授权的终端窗口中使用）
   wxctl status               查看运行状态与最近日志
+  wxctl perms [request]      一键检查/申请全部 macOS 权限（屏幕录制/辅助功能/FDA/文档/自动化/麦克风）
   wxctl log [n]              查看日志
   wxctl test <命令>          本地模拟一条微信消息（不真正发送）
   wxctl send <文本>          手动向微信发送文本
@@ -1251,6 +1414,7 @@ case "${1:-help}" in
     restart)    do_stop; do_start ;;
     run)        _daemon ;;
     status)     do_cli_status ;;
+    perms|perm) shift; do_perms "$@" ;;
     log)        tail -n "${2:-80}" "$LOG_FILE" ;;
     test)       shift; do_test "$@" ;;
     send)       shift; send_text "$*" ;;
