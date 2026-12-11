@@ -448,6 +448,13 @@ _ = s.wait(timeout: .now() + 20)' >/dev/null 2>&1
     fi
 }
 
+# 微信端授权入口：把自检/申请结果回传微信
+do_perms_msg() {
+    local mode="${1:-request}" out
+    out="$(do_perms "$mode" 2>&1)"
+    send_text "$out"
+}
+
 # ---------------------------------------------------------------- 控制动作
 
 asks_desktop_access() {
@@ -517,6 +524,7 @@ capabilities_text() {
 - 微信发送者白名单
 - 默认禁止 sudo 和高风险破坏性命令
 - 解锁密码保存在 macOS 钥匙串
+- 帮我授权、/perms：检查并申请屏幕录制/辅助功能/完全磁盘访问等权限
 - /help、/features：查看命令帮助或完整能力清单
 
 限制
@@ -564,6 +572,10 @@ do_help() {
   直接发任意文字 = 与 AI 对话
   有副作用操作会先发命令预览
   回复「同意执行」执行 /「取消」放弃
+
+🔐 权限
+  帮我授权 / /perms   检查并申请全部权限
+  检查权限 / 权限      只查看当前权限状态
 
 📋 帮助
   /features  列出当前全部内置能力与限制
@@ -1092,6 +1104,8 @@ _handle() {
         锁屏*)  do_lock; return 0 ;;
         解锁*)  do_unlock "$(printf '%s' "${body#解锁}" | sed 's/^[[:space:]]*//')"; return 0 ;;
         状态)   do_status; return 0 ;;
+        帮我授权*|申请权限*|授权*)  do_perms_msg request; return 0 ;;
+        检查权限*|权限*)            do_perms_msg check; return 0 ;;
         帮助)   do_help; return 0 ;;
     esac
 
@@ -1101,6 +1115,7 @@ _handle() {
 
     case "$cmd" in
         /help|help)                 do_help ;;
+        /perms|/perm|/授权|/权限)   do_perms_msg "${rest:-request}" ;;
         /status|status|/状态)       do_status ;;
         /shot|/screenshot|/截图|/截屏) do_shot ;;
         /open|/打开)                do_open "$rest" ;;

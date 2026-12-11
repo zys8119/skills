@@ -93,6 +93,8 @@ wxctl perms            # 只检查：输出当前 TCC 归属与各项权限状�
 wxctl perms request    # 检查 + 触发可自动申请的授权，并自动打开对应系统设置面板
 ```
 
+微信端同样可用：发 `帮我授权`（或 `/perms`、`/授权`）等价于 `perms request`，发 `检查权限`（或 `权限`）等价于 `perms`，结果会直接回传微信。
+
 示例输出：
 
 ```text
@@ -139,6 +141,8 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
 | `/say <文本>` | 语音朗读 |
 | `/app` | 前台应用 |
 | `/features`、`/capabilities`、`/能力` | 列出当前全部内置能力与限制 |
+| `帮我授权`、`/perms`、`/授权` | 检查并申请全部 macOS 权限（结果回传微信） |
+| `检查权限`、`权限` | 只查看当前权限状态，不触发申请 |
 | `/ai <问题>` | AI 对话；默认 Codex，失败后 Claude 兜底 |
 
 未命中的 `/命令` 和直接发送的普通文字都会交给同一个 AI 处理器。AI 会自行分析请求，并在需要时使用本机工具处理。
